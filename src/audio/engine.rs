@@ -174,6 +174,11 @@ impl AudioEngine {
         self.dead_flag.load(Ordering::Relaxed)
     }
 
+    /// The flag behind [`AudioEngine::is_dead`], for the mixer core
+    pub fn stopped_flag(&self) -> Arc<AtomicBool> {
+        self.dead_flag.clone()
+    }
+
     /// Request the audio engine to quit
     pub fn quit(&mut self) {
         self.quit_flag.store(true, Ordering::SeqCst);
@@ -188,7 +193,8 @@ impl Drop for AudioEngine {
 
 /// JACK notification handler
 struct Notifications {
-    /// Set when the server shuts the client down, so the UI can report it
+    /// Set when the server shuts the client down, so that the UI and headless
+    /// mode can report it and the mixer core refuses further changes
     dead_flag: Arc<AtomicBool>,
 }
 

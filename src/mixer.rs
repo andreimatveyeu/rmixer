@@ -9,6 +9,7 @@
 //! order as the changes to the core state, its copy of the state cannot drift.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rtrb::Producer;
@@ -50,6 +51,10 @@ pub enum CoreError {
 
     /// The mixer is shutting down and has saved its final state
     Closed,
+
+    /// The audio server has shut the audio engine down, so no change can
+    /// reach the audio thread any more
+    EngineStopped,
 }
 
 impl fmt::Display for CoreError {
@@ -60,6 +65,7 @@ impl fmt::Display for CoreError {
             CoreError::SoloOnOutput => "solo is only available on inputs",
             CoreError::InvalidVolume => "volume must be a finite number",
             CoreError::Closed => "mixer is shutting down",
+            CoreError::EngineStopped => "audio engine has stopped",
         })
     }
 }
@@ -69,6 +75,9 @@ pub struct MixerCore {
     state: MixerState,
     control_producer: Producer<ControlMsg>,
     closed: bool,
+
+    /// Set by the audio engine when the audio server shuts it down
+    engine_stopped: Arc<AtomicBool>,
 }
 
 impl MixerCore {
@@ -79,7 +88,15 @@ impl MixerCore {
             state,
             control_producer,
             closed: false,
+            engine_stopped: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Refuse changes once `flag` is set, as they would no longer reach the
+    /// audio thread. The flag is only read here, never waited on.
+    pub fn with_engine_stopped_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.engine_stopped = flag;
+        self
     }
 
     /// Current state
@@ -126,6 +143,11 @@ impl MixerCore {
     ) -> Result<(), CoreError> {
         if self.closed {
             return Err(CoreError::Closed);
+        }
+        // A change racing with a JACK shutdown can still be accepted here.
+        // That is harmless: the core keeps it, so the volume is still saved.
+        if self.engine_stopped.load(Ordering::Relaxed) {
+            return Err(CoreError::EngineStopped);
         }
         if kind == ChannelKind::Output && update.soloed.is_some() {
             return Err(CoreError::SoloOnOutput);
@@ -485,6 +507,36 @@ pub(crate) mod tests {
         );
         assert_eq!(core.toggle_soloed(0), Err(CoreError::Closed));
         assert_eq!(core.state().inputs[0].volume_db, -6.0);
+    }
+
+    #[test]
+    fn core_refuses_changes_once_the_engine_has_stopped() {
+        let (producer, consumer) = RingBuffer::new(8);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut core =
+            MixerCore::new(test_state(), producer).with_engine_stopped_flag(stopped.clone());
+        core.update(ChannelKind::Input, 0, volume(1.0)).unwrap();
+
+        stopped.store(true, Ordering::Relaxed);
+        assert_eq!(
+            core.update(ChannelKind::Input, 0, volume(2.0)),
+            Err(CoreError::EngineStopped)
+        );
+        assert_eq!(
+            core.toggle_muted(ChannelKind::Output, 0),
+            Err(CoreError::EngineStopped)
+        );
+        assert_eq!(core.toggle_soloed(0), Err(CoreError::EngineStopped));
+        assert_eq!(core.state().inputs[0].volume_db, 1.0);
+        assert_eq!(consumer.slots(), 1);
+
+        // Closing still takes precedence, and the volumes can still be read
+        core.close();
+        assert_eq!(
+            core.update(ChannelKind::Input, 0, volume(2.0)),
+            Err(CoreError::Closed)
+        );
+        assert_eq!(core.volumes(ChannelKind::Input), vec![1.0, 0.0]);
     }
 
     #[test]

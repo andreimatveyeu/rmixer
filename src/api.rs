@@ -481,7 +481,7 @@ fn patch_channel(
 
 fn status_for(error: CoreError) -> u16 {
     match error {
-        CoreError::QueueFull | CoreError::Closed => 503,
+        CoreError::QueueFull | CoreError::Closed | CoreError::EngineStopped => 503,
         CoreError::UnknownChannel => 404,
         CoreError::SoloOnOutput | CoreError::InvalidVolume => 400,
     }
@@ -697,6 +697,19 @@ mod tests {
         core.lock().close();
         let (status, _) = patch(&core, "/api/v1/inputs/Mic", r#"{"muted": true}"#);
         assert_eq!(status, 503);
+        assert_eq!(state(&core)["inputs"][0]["muted"], json!(false));
+    }
+
+    #[test]
+    fn stopped_engine_returns_an_error() {
+        let (producer, _consumer) = RingBuffer::new(8);
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let core = SharedCore::new(
+            MixerCore::new(test_state(), producer).with_engine_stopped_flag(stopped),
+        );
+        let (status, response) = patch(&core, "/api/v1/inputs/Mic", r#"{"muted": true}"#);
+        assert_eq!(status, 503);
+        assert_eq!(response["error"], json!("audio engine has stopped"));
         assert_eq!(state(&core)["inputs"][0]["muted"], json!(false));
     }
 

@@ -20,10 +20,9 @@ use ratatui::{
     Frame, Terminal,
 };
 
-use crate::audio::AudioEngine;
-use crate::config::Config;
 use crate::ipc::{ChannelKind, ChannelState, MixerState, VOLUME_STEP_DB};
-use crate::mixer::{ChannelUpdate, CoreError, MixerCore, SharedCore, VolumeChange};
+use crate::lifecycle::Lifecycle;
+use crate::mixer::{ChannelUpdate, CoreError, SharedCore, VolumeChange};
 
 use super::widgets::ChannelStrip;
 
@@ -48,8 +47,8 @@ pub enum SelectionType {
 
 /// Main application state
 pub struct App {
-    /// Audio engine handle
-    audio_engine: AudioEngine,
+    /// The running mixer: audio engine, core and config
+    mixer: Lifecycle,
 
     /// Mixer core, the source of truth for volume, mute and solo. Shared
     /// with the API server when it is enabled.
@@ -76,24 +75,17 @@ pub struct App {
 
     /// Client name for display
     client_name: String,
-    
-    /// Configuration (for saving volumes on exit)
-    config: Config,
 }
 
 impl App {
-    /// Create a new application
-    pub fn new(config: Config) -> Result<Self> {
-        let client_name = config.client_name.clone();
+    /// Create the TUI for a running mixer
+    pub fn new(mixer: Lifecycle, client_name: String) -> Self {
+        let core = mixer.core();
+        // The display starts from the core's settings, with empty meters
+        let mixer_state = core.lock().state().clone();
 
-        // Create audio engine and the core that controls it. Both start
-        // from the volumes in the config, so nothing needs sending yet.
-        let (audio_engine, control_producer) = AudioEngine::new(config.clone())?;
-        let mixer_state = MixerState::from_config(&config);
-        let core = SharedCore::new(MixerCore::new(mixer_state.clone(), control_producer));
-
-        Ok(Self {
-            audio_engine,
+        Self {
+            mixer,
             core,
             mixer_state,
             selected_channel: 0,
@@ -102,13 +94,7 @@ impl App {
             last_frame: Instant::now(),
             last_meter_update: Instant::now(),
             client_name,
-            config,
-        })
-    }
-
-    /// Handle to the mixer core, for the API server
-    pub fn core(&self) -> SharedCore {
-        self.core.clone()
+        }
     }
 
     /// Run the main application loop
@@ -131,30 +117,12 @@ impl App {
         )?;
         terminal.show_cursor()?;
 
-        // Save volumes to config
-        self.save_volumes();
-
-        // Stop audio engine
-        self.audio_engine.quit();
-
-        result
-    }
-    
-    /// Save current volume levels to config file
-    fn save_volumes(&mut self) {
-        // Close the core first, so that no later API request can report
-        // success for a change that will not be saved.
-        let (input_volumes, output_volumes) = {
-            let mut core = self.core.lock();
-            core.close();
-            (core.volumes(ChannelKind::Input), core.volumes(ChannelKind::Output))
-        };
-
-        self.config.update_volumes(&input_volumes, &output_volumes);
-        
-        if let Err(e) = self.config.save() {
+        // Close the core, save the volumes and stop the audio engine
+        if let Err(e) = self.mixer.shutdown() {
             eprintln!("Warning: Failed to save config: {}", e);
         }
+
+        result
     }
 
     /// Main event loop
@@ -189,7 +157,7 @@ impl App {
 
     /// Process meter updates from the audio thread
     fn process_meter_updates(&mut self) {
-        while let Some(meter) = self.audio_engine.try_recv_meter() {
+        while let Some(meter) = self.mixer.engine_mut().try_recv_meter() {
             self.last_meter_update = Instant::now();
             let num_inputs = self.mixer_state.inputs.len();
 
@@ -404,7 +372,7 @@ impl App {
         let mut title_spans = vec![Span::raw(format!(" RMixer - {} ", self.client_name))];
 
         // Show a warning when the audio engine is no longer running
-        if self.audio_engine.is_dead() {
+        if self.mixer.engine().is_dead() {
             title_spans.push(Span::styled(
                 " AUDIO ENGINE STOPPED ",
                 Style::default().fg(Color::White).bg(Color::Red),

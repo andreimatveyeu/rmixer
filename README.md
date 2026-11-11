@@ -18,6 +18,7 @@ A low-latency audio mixer application for JACK with a terminal user interface. W
 - **Volume Persistence**: Volume levels are saved to config file on exit
 - **Manual Connections**: Ports are exposed for manual connection via `jack_connect`, `qjackctl`, etc.
 - **Control API**: Optional HTTP + JSON API for reading and changing volume, mute and solo
+- **Headless Mode**: Runs without the TUI as a background service, controlled through the API
 
 ## Requirements
 
@@ -66,6 +67,7 @@ rmixer --config config.yaml
 - `--api-listen [<ADDR>]`: Enable the [control API](#control-api). Off by default
 - `--api-key-file <PATH>`: Read the API key from a file. Either this or `--api-key` is required when the API is enabled
 - `--api-key <KEY>`: Key that API clients must send, given on the command line
+- `--headless`: Run without the TUI, controlled through the API alone. See [Headless mode](#headless-mode)
 - `-v, --verbose`: Enable verbose logging
 - `-h, --help`: Print help
 - `-V, --version`: Print version
@@ -147,7 +149,7 @@ Or use graphical tools like `qjackctl`, `qpwgraph`, or `helvum`.
 
 ## Control API
 
-External clients can read and change channel settings over HTTP while the TUI is running. Changes from the API and the keyboard act on the same state, so the TUI shows API changes on the next frame, and volumes changed through the API are saved to the config file on exit like any others.
+External clients can read and change channel settings over HTTP while rmixer is running, with the TUI or in [headless mode](#headless-mode). Changes from the API and the keyboard act on the same state, so the TUI shows API changes on the next frame, and volumes changed through the API are saved to the config file on exit like any others.
 
 The API runs inside the `rmixer` process and exits with it. It is off by default. Enable it with `--api-listen` or with `api_listen` in the config file; the command line takes precedence and is not written to the config file. Either way, you must also give an API key, preferably in a file that only you can read:
 
@@ -227,9 +229,44 @@ Errors have a JSON body of the form `{"error": "..."}`:
 | `404` | Unknown channel or path |
 | `405` | Wrong method for this path |
 | `413` | Request body too large |
-| `503` | The control queue is full, or rmixer is shutting down. Nothing was changed; a full queue is usually temporary, so the request can be retried |
+| `503` | The control queue is full, rmixer is shutting down, or the JACK server has shut the audio engine down. Nothing was changed; a full queue is usually temporary, so the request can be retried |
 
 Meter data is not available through the API, and mute and solo are not persisted.
+
+## Headless Mode
+
+With `--headless`, rmixer runs without the TUI: it does not touch the terminal, needs none, and does not read standard input. It is controlled through the [control API](#control-api) alone, which behaves exactly as with the TUI, so the API must be enabled: rmixer refuses to start with `--headless` and no API listen address.
+
+```bash
+rmixer --config config.yaml --headless --api-listen --api-key-file ~/.config/rmixer/api-key
+```
+
+rmixer then runs until it is stopped:
+
+- **SIGINT or SIGTERM**: rmixer stops accepting changes, saves the volumes to the config file and exits with status 0. Further signals during this shutdown are ignored, so the save always completes.
+- **JACK shuts the client down**, for example because the JACK server stopped: rmixer logs the reason, saves the volumes and exits with status 1, so that a service manager can restart it. From that moment the API answers changes with `503`, as they would no longer reach the audio.
+
+The TUI does not exit when JACK shuts the client down: once its title bar shows `AUDIO ENGINE STOPPED`, key presses no longer change the mixer, and the volumes are saved when you quit.
+
+As with the TUI, volumes are saved only on these exits, not while running, so changes since startup are lost if rmixer is killed with SIGKILL or crashes. Warnings and errors go to standard error; `--verbose` adds more detail.
+
+A systemd user unit could look like this. Adjust the path in `ExecStart` to where the `rmixer` binary is installed. `After=pipewire.service` applies when PipeWire runs as a systemd user service, which most distributions do; with another JACK server, order the unit after that server instead.
+
+```ini
+[Unit]
+Description=RMixer audio mixer
+After=pipewire.service
+
+[Service]
+ExecStart=%h/.cargo/bin/rmixer --config %h/.config/rmixer/config.yaml --headless --api-listen --api-key-file %h/.config/rmixer/api-key
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user stop` sends SIGTERM, so the volumes are saved.
 
 ## Architecture
 
@@ -254,6 +291,7 @@ Meter data is not available through the API, and mute and solo are not persisted
 ```
 
 - **Mixer core**: The single source of truth for volume, mute and solo. The TUI and the API act on it through the same operations, and it alone sends control messages. The audio thread never touches it or its lock
+- **One shutdown sequence**: The TUI and headless mode stop the same way: close the core, so that later requests are refused rather than lost, save the volumes, then stop the audio engine. In headless mode there is no UI thread, and meter data goes unread
 - **Absolute control messages**: Messages carry the value to set, and are queued in the same order as the changes to the core, so the audio thread stays in step with it. If a change does not fit in the queue, the core is left as it was
 - **Lock-free communication** via `rtrb` ring buffers
 - **Real-time safe** audio processing (no allocations in audio callback)

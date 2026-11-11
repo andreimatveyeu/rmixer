@@ -7,15 +7,17 @@
 //! - Per-channel volume, mute, and solo controls
 //! - Terminal-based user interface
 //! - Optional HTTP control API for external clients
+//! - Headless mode, controlled through the API alone
 
 mod api;
 mod audio;
 mod config;
 mod ipc;
+mod lifecycle;
 mod mixer;
 mod ui;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -54,6 +56,11 @@ struct Args {
     #[arg(long, value_name = "PATH", conflicts_with = "api_key")]
     api_key_file: Option<PathBuf>,
 
+    /// Run without the TUI, controlled through the control API alone, until
+    /// SIGINT or SIGTERM. Requires the API to be enabled.
+    #[arg(long)]
+    headless: bool,
+
     /// Enable verbose logging
     #[arg(short, long)]
     verbose: bool,
@@ -88,6 +95,7 @@ fn main() -> Result<()> {
     // for this run only: it is not written to the config file. Nor is the
     // key, which goes to the API server alone.
     let api_listen = args.api_listen.as_deref().or(config.api_listen.as_deref());
+    check_headless(args.headless, api_listen)?;
     let api_key = match &args.api_key_file {
         Some(path) => Some(api::read_key_file(path)?),
         None => args.api_key,
@@ -99,14 +107,37 @@ fn main() -> Result<()> {
         })
         .transpose()?;
 
-    // Create and run the application
-    let app = ui::App::new(config)?;
+    // Signals are caught before the API starts, so that every change it
+    // accepts is saved. Without --headless they keep their default action.
+    let stop = args
+        .headless
+        .then(lifecycle::register_stop_signals)
+        .transpose()
+        .context("Failed to install signal handlers")?;
+
+    // Start the mixer, then run it with or without the TUI
+    let client_name = config.client_name.clone();
+    let mixer = lifecycle::Lifecycle::start(config)?;
     if let Some(server) = api_server {
-        server.spawn(app.core())?;
+        server.spawn(mixer.core())?;
     }
-    app.run()?;
+    match stop {
+        Some(stop) => lifecycle::run_headless(mixer, &stop)?,
+        None => ui::App::new(mixer, client_name).run()?,
+    }
 
     log::info!("RMixer exiting");
+    Ok(())
+}
+
+/// Headless mode needs the API, as nothing else could control the mixer
+fn check_headless(headless: bool, api_listen: Option<&str>) -> Result<()> {
+    if headless && api_listen.is_none() {
+        bail!(
+            "--headless needs the control API, as nothing else can control the \
+             mixer: use --api-listen, or api_listen in the config file"
+        );
+    }
     Ok(())
 }
 
@@ -143,6 +174,37 @@ mod tests {
     fn repeated_api_key_error_does_not_print_it() {
         let error = parse(&["--api-key", "test-key", "--api-key", "test-key"]).unwrap_err();
         assert!(!error.to_string().contains("test-key"));
+    }
+
+    #[test]
+    fn headless_is_off_by_default() {
+        assert!(!parse(&[]).unwrap().headless);
+    }
+
+    #[test]
+    fn headless_is_a_flag_without_a_value() {
+        let args = parse(&["--headless", "--api-listen"]).unwrap();
+        assert!(args.headless);
+        assert_eq!(args.api_listen.as_deref(), Some(api::DEFAULT_LISTEN));
+        assert!(parse(&["--headless=yes"]).is_err());
+    }
+
+    #[test]
+    fn headless_without_the_api_is_an_error() {
+        let error = check_headless(true, None).unwrap_err().to_string();
+        assert!(error.contains("--headless"), "{error}");
+        assert!(error.contains("--api-listen"), "{error}");
+        assert!(error.contains("api_listen in the config file"), "{error}");
+    }
+
+    #[test]
+    fn headless_with_the_api_is_fine() {
+        assert!(check_headless(true, Some(api::DEFAULT_LISTEN)).is_ok());
+    }
+
+    #[test]
+    fn tui_needs_no_api() {
+        assert!(check_headless(false, None).is_ok());
     }
 
     #[test]
